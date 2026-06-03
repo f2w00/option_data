@@ -1,0 +1,13 @@
+[project]
+name = "option-data"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "python-binance",
+    "pandas",
+    "pyarrow",
+    "msgpack>=1.1.2",
+    "websockets>=16.0",
+]
