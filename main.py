@@ -193,4 +193,4 @@ async def bn_stream(
 
 
 if __name__ == "__main__":
-    asyncio.run(bn_stream("BTCUSDT", "2m"))
+    asyncio.run(bn_stream("BTCUSDT", "3m"))
