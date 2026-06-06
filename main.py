@@ -85,9 +85,18 @@ def get_options_add_data(
 
 
 def make_on_err(log_path: str = "errors.log") -> Callable[[Any], None]:
+    from logging.handlers import RotatingFileHandler
+
+    handler = RotatingFileHandler(
+        log_path, maxBytes=10 * 1024 * 1024, backupCount=3
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s"))
+    err_logger = logging.getLogger("errors")
+    err_logger.addHandler(handler)
+    err_logger.setLevel(logging.ERROR)
+
     def on_err(e: Any):
-        with open(log_path, "a") as f:
-            f.write(f"{datetime.now()} | {type(e).__name__}: {e}\n")
+        err_logger.error("%s: %s", type(e).__name__, e)
 
     return on_err
 
@@ -147,6 +156,7 @@ async def live_stream(
                     break
                 except Exception as e:
                     on_err(e)
+                    await asyncio.sleep(5)
     finally:
         await ts.close()
         await client.close_connection()
