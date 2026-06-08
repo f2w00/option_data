@@ -6,6 +6,7 @@ from typing import Any, Callable, Coroutine, Literal
 
 import pandas as pd
 from binance import AsyncClient, BinanceSocketManager, Client
+from binance.exceptions import ReadLoopClosed
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +88,13 @@ def get_options_add_data(
 def make_on_err(log_path: str = "errors.log") -> Callable[[Any], None]:
     from logging.handlers import RotatingFileHandler
 
-    handler = RotatingFileHandler(
-        log_path, maxBytes=10 * 1024 * 1024, backupCount=3
-    )
-    handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s"))
     err_logger = logging.getLogger("errors")
-    err_logger.addHandler(handler)
+    if not err_logger.handlers:
+        handler = RotatingFileHandler(
+            log_path, maxBytes=10 * 1024 * 1024, backupCount=3
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(message)s"))
+        err_logger.addHandler(handler)
     err_logger.setLevel(logging.ERROR)
 
     def on_err(e: Any):
@@ -136,7 +138,12 @@ async def live_stream(
             while True:
                 try:
                     res = await tscm.recv()
-                    if "k" in res:
+
+                    if isinstance(res, dict) and res.get("e") == "error":
+                        on_err(res)
+                        break
+
+                    if isinstance(res, dict) and "k" in res:
                         if res["k"]["x"]:
                             k = res["k"]
                             add_to = await add_data()
@@ -153,6 +160,9 @@ async def live_stream(
                     else:
                         on_err(res)
                 except KeyboardInterrupt:
+                    raise
+                except ReadLoopClosed as e:
+                    on_err(e)
                     break
                 except Exception as e:
                     on_err(e)
@@ -192,14 +202,23 @@ async def bn_stream(
         otm_itm=otm_itm,
     )
 
-    await live_stream(
-        on_err=on_err,
-        on_data=on_data,
-        add_data=add_data,
-        symbol=symbol,
-        interval=interval,
-    )
-    logger.info("stop bn_stream: symbol=%s", symbol)
+    while True:
+        try:
+            await live_stream(
+                on_err=on_err,
+                on_data=on_data,
+                add_data=add_data,
+                symbol=symbol,
+                interval=interval,
+            )
+        except KeyboardInterrupt:
+            logger.info("stop bn_stream: symbol=%s", symbol)
+            break
+        except Exception as e:
+            on_err(e)
+
+        logger.info("reconnect in 10s: symbol=%s interval=%s", symbol, interval)
+        await asyncio.sleep(10)
 
 
 if __name__ == "__main__":
