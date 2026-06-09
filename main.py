@@ -114,9 +114,6 @@ def make_on_data(
         if len(df) > 20000:
             df = df.tail(20000)
         df.to_parquet(parquet_path, index=False)
-        logger.info(
-            "written %s | rows=%d ts=%d", parquet_path, len(df), frame.get("ts", 0)
-        )
 
     return on_data
 
