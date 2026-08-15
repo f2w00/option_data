@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>USDC Linear 3m K线 × BEP 边界</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;background:#131722;color:#d1d4dc;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Microsoft YaHei",sans-serif}
+  #wrap{position:relative;height:100%;min-height:100vh}
+  #chart{position:absolute;top:0;left:0;width:100%;height:100%}
+   #legend{position:absolute;top:10px;left:12px;right:190px;z-index:10;display:flex;flex-wrap:wrap;gap:6px 18px;
+    background:rgba(19,23,34,.85);padding:8px 12px;border-radius:8px;font-size:12px;pointer-events:none}
+  #legend .item{display:inline-flex;align-items:center;gap:6px}
+   #legend i{width:16px;height:3px;border-radius:2px;display:inline-block}
+   #legend i.dash{background:repeating-linear-gradient(90deg,currentColor 0 6px,transparent 6px 11px)}
+   #controls{position:absolute;top:10px;right:12px;z-index:10;display:flex;gap:6px}
+   #controls select{height:30px;border:1px solid #2a2e39;border-radius:4px;background:#1f2531;
+     color:#d1d4dc;padding:0 8px;font-size:12px;outline:none}
+   #status{position:absolute;bottom:12px;left:12px;z-index:10;font-size:11px;color:#8b929c;
+     background:rgba(19,23,34,.7);padding:4px 8px;border-radius:6px}
+   @media (max-width:640px){
+     #legend{top:48px;right:12px}
+   }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="legend"></div>
+  <div id="controls">
+    <select id="currency" aria-label="标的">
+      <option value="BTC">BTC</option>
+      <option value="ETH">ETH</option>
+      <option value="SOL">SOL</option>
+      <option value="XRP">XRP</option>
+      <option value="AVAX">AVAX</option>
+    </select>
+    <select id="limit" aria-label="K线数量">
+      <option value="5000">5,000</option>
+      <option value="10000">10,000</option>
+      <option value="20000">20,000</option>
+    </select>
+  </div>
+  <div id="chart"></div>
+  <div id="status">加载中…</div>
+</div>
+<script src="lightweight-charts.standalone.production.js"></script>
+<script>
+if (typeof LightweightCharts === 'undefined') {
+  document.write('<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.3/dist/lightweight-charts.standalone.production.js"><\/script>');
+}
+</script>
+<script>
+(function(){
+  // 到期日调色板（put 冷色实线 / call 暖色虚线）
+  var palette = [['#2563eb','#f97316'],['#7c3aed','#db2777'],['#0891b2','#e11d48'],
+                 ['#059669','#dc2626'],['#d97706','#4f46e5']];
+
+  var chart = LightweightCharts.createChart(document.getElementById('chart'), {
+    layout: { background:{type:'solid', color:'#131722'}, textColor:'#d1d4dc', fontSize:11 },
+    grid: { vertLines:{color:'#1f2531'}, horzLines:{color:'#1f2531'} },
+    rightPriceScale: { borderColor:'#2a2e39' },
+    timeScale: { borderColor:'#2a2e39', timeVisible:true, secondsVisible:false, rightOffset:4, barSpacing:7 },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  });
+
+  var candle = chart.addCandlestickSeries({
+    upColor:'#26a69a', downColor:'#ef5350', borderVisible:false,
+    wickUpColor:'#26a69a', wickDownColor:'#ef5350',
+  });
+  var spotLine = chart.addLineSeries({
+    color:'#f0b90b', lineWidth:2, lastValueVisible:true,
+    priceFormat:{type:'price', precision:0, minMove:1},
+  });
+
+  var bepLines = {};
+   var expIndex = {};
+   var expCount = 0;
+   var lastBarTime = 0;
+   var refreshVersion = 0;
+   var legendEl = document.getElementById('legend');
+   var statusEl = document.getElementById('status');
+   var currencyEl = document.getElementById('currency');
+   var limitEl = document.getElementById('limit');
+
+  function colorFor(exp, side){
+    if (!(exp in expIndex)) expIndex[exp] = expCount++;
+    var pair = palette[expIndex[exp] % palette.length];
+    return side === 'put' ? pair[0] : pair[1];
+  }
+
+  function renderLegend(){
+    // 全部到期日；活跃彩色，已结算灰色 + 标注
+    var items = ['<span class="item"><i style="background:#f0b90b"></i>现货</span>'];
+    for (var exp in expIndex){
+      var active = !!activeExp[exp];
+      var pair = palette[expIndex[exp] % palette.length];
+      var pc = active ? pair[0] : '#5b6270';
+      var cc = active ? pair[1] : '#5b6270';
+      var suffix = active ? '' : ' 已结算';
+      items.push('<span class="item"><i style="background:'+pc+'"></i>'+exp+' put BEP'+suffix+'</span>');
+      items.push('<span class="item"><i class="dash" style="color:'+cc+'"></i>'+exp+' call BEP'+suffix+'</span>');
+    }
+    legendEl.innerHTML = items.join('');
+  }
+
+  function setStatus(msg){ statusEl.textContent = msg; }
+
+   function currentCurrency(){ return currencyEl.value; }
+   function currentLimit(){ return Number(limitEl.value); }
+
+   async function loadKlines(first, version){
+    try{
+      var currency = currentCurrency();
+      var limit = currentLimit();
+      var r = await fetch('/klines?currency='+encodeURIComponent(currency)+'&limit='+limit);
+      var k = await r.json();
+      if (version !== refreshVersion) return;
+      if (!Array.isArray(k) || !k.length){ setStatus('K 线暂无数据'); return; }
+      if (first || !lastBarTime){
+        candle.setData(k);
+        chart.timeScale().fitContent();
+      } else {
+        // 增量：只更新 >= lastBarTime 的 bar
+        for (var i=0;i<k.length;i++){
+          if (k[i].time >= lastBarTime) candle.update(k[i]);
+        }
+      }
+      lastBarTime = k[k.length-1].time;
+      setStatus(currency + ' · K线 ' + k.length + ' 根 · 最新收盘 ' + k[k.length-1].close.toFixed(4));
+    }catch(e){ setStatus('K 线加载失败: ' + e); }
+  }
+
+  var activeExp = {};   // expiry -> 是否活跃（用于图例 + 灰色标注）
+
+   async function loadBep(version){
+    try{
+      var currency = currentCurrency();
+      var r = await fetch('/bep?currency='+encodeURIComponent(currency));
+      var d = await r.json();
+      if (version !== refreshVersion) return;
+      if(d.spot && d.spot.length) spotLine.setData(d.spot);
+      activeExp = {};
+      (d.series || []).forEach(function(s){
+        var key = s.expiry + '_' + s.side;
+        var active = s.active !== false;
+        if (active) activeExp[s.expiry] = true;
+        var color = active ? colorFor(s.expiry, s.side) : '#5b6270';
+        var width = active ? 2 : 1;
+        if(!bepLines[key]){
+          bepLines[key] = chart.addLineSeries({
+            color: color, lineWidth: width, lastValueVisible: active,
+            lineStyle: s.side === 'put' ? LightweightCharts.LineStyle.Solid : LightweightCharts.LineStyle.Dashed,
+            priceFormat:{type:'price', precision:0, minMove:1},
+          });
+        } else {
+          // 状态可能变化（活跃→已结算），更新样式
+          bepLines[key].applyOptions({ color: color, lineWidth: width, lastValueVisible: active });
+        }
+        if(s.points && s.points.length) bepLines[key].setData(s.points);
+      });
+      renderLegend();
+    }catch(e){ console.error('bep', e); }
+   }
+
+   function resetBepLines(){
+     for (var key in bepLines) chart.removeSeries(bepLines[key]);
+     bepLines = {};
+     spotLine.setData([]);
+     expIndex = {};
+     expCount = 0;
+     activeExp = {};
+     legendEl.innerHTML = '';
+   }
+
+   function loadAll(){
+     refreshVersion++;
+     lastBarTime = 0;
+     resetBepLines();
+     document.title = currentCurrency() + ' USDC Linear 3m K线 × BEP 边界';
+     loadKlines(true, refreshVersion);
+     loadBep(refreshVersion);
+   }
+
+   currencyEl.addEventListener('change', loadAll);
+   limitEl.addEventListener('change', loadAll);
+   loadAll();
+   // Deribit 无公开 K 线 WS，用轮询刷新最后一根（3m bar 内 15s 一次足够实时）。
+   setInterval(function(){ loadKlines(false, refreshVersion); }, 15000);
+   setInterval(function(){ loadBep(refreshVersion); }, 60000);
+})();
+</script>
+</body>
+</html>

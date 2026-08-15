@@ -9,5 +9,6 @@ dependencies = [
     "pandas",
     "pyarrow",
     "msgpack>=1.1.2",
+    "requests>=2.31",
     "websockets>=16.0",
 ]

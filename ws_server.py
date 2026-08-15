@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Any, Callable, Coroutine
 
@@ -69,8 +70,10 @@ async def start_server():
         level=logging.WARNING,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
-    logger.info("websocket server starting on 0.0.0.0:8765, parquet=%s", parquet_path)
-    server = await websockets.serve(handle_connection, "0.0.0.0", 8765)
+    host = os.environ.get("WS_HOST", "0.0.0.0")
+    port = int(os.environ.get("WS_PORT", "8765"))
+    logger.info("websocket server starting on %s:%d, parquet=%s", host, port, parquet_path)
+    server = await websockets.serve(handle_connection, host, port)
     await server.wait_closed()
 
 

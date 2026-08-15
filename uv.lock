@@ -549,6 +549,7 @@ dependencies = [
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "python-binance" },
+    { name = "requests" },
     { name = "websockets" },
 ]
 
@@ -558,6 +559,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "python-binance" },
+    { name = "requests", specifier = ">=2.31" },
     { name = "websockets", specifier = ">=16.0" },
 ]
 
