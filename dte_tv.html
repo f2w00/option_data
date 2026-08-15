@@ -75,10 +75,11 @@ if (typeof LightweightCharts === 'undefined') {
   });
 
   var bepLines = {};
-   var expIndex = {};
-   var expCount = 0;
-   var lastBarTime = 0;
-   var refreshVersion = 0;
+  var expIndex = {};
+  var expCount = 0;
+  var lastBarTime = 0;
+  var refreshVersion = 0;
+  var RECENT_VISIBLE_BARS = 500;
    var legendEl = document.getElementById('legend');
    var statusEl = document.getElementById('status');
    var currencyEl = document.getElementById('currency');
@@ -107,6 +108,11 @@ if (typeof LightweightCharts === 'undefined') {
 
   function setStatus(msg){ statusEl.textContent = msg; }
 
+  function focusLatestBars(barCount){
+    var from = Math.max(0, barCount - RECENT_VISIBLE_BARS);
+    chart.timeScale().setVisibleLogicalRange({ from: from, to: barCount + 4 });
+  }
+
    function currentCurrency(){ return currencyEl.value; }
    function currentLimit(){ return Number(limitEl.value); }
 
@@ -120,7 +126,7 @@ if (typeof LightweightCharts === 'undefined') {
       if (!Array.isArray(k) || !k.length){ setStatus('K 线暂无数据'); return; }
       if (first || !lastBarTime){
         candle.setData(k);
-        chart.timeScale().fitContent();
+        focusLatestBars(k.length);
       } else {
         // 增量：只更新 >= lastBarTime 的 bar
         for (var i=0;i<k.length;i++){

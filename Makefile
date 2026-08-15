@@ -6,13 +6,13 @@ WS_PORT ?= 8765
 
 help:
 	@printf '%s\n' \
-	  'make start         启动原数据流、WebSocket、BEP 采集器和图表 HTTP 服务' \
+	  'make start         启动 BEP 采集器和图表 HTTP 服务' \
 	  'make stream        启动原始 Binance 数据流（main.py）' \
 	  'make ws            启动 WebSocket 服务，默认端口 8765' \
 	  'make bep-collector 启动 Deribit BEP 采集器' \
 	  'make bep           启动图表 HTTP 服务，固定端口 8766'
 
-start: stream ws bep-collector bep
+start: bep-collector bep
 
 stream:
 	nohup $(UV) python main.py > run.log 2>&1 &
