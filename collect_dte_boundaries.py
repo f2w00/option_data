@@ -1,4 +1,4 @@
-"""采集 Deribit USDC linear 期权的短期期权 BEP 边界到分标的 CSV。"""
+"""采集 Deribit USDC linear 期权 BEP 边界和 3m K 线到本地 CSV。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ if isinstance(sys.stdout, TextIOWrapper):
 BASE = "https://www.deribit.com/api/v2"
 DEFAULT_CURRENCIES = ("BTC", "ETH", "SOL", "XRP", "AVAX")
 DEFAULT_MAX_ROWS = 20_000
+KLINE_BACKFILL_ROWS = 400
+KLINE_MAX_ROWS = 20_000
 HEADER = [
     "ts_utc",
     "spot",
@@ -34,6 +36,7 @@ HEADER = [
     "bep",
 ]
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent
+KLINE_HEADER = ["time", "open", "high", "low", "close", "volume"]
 
 
 def get(path: str, params: dict[str, str]) -> Any:
@@ -47,6 +50,79 @@ def get(path: str, params: dict[str, str]) -> Any:
 
 def csv_path(data_dir: Path, currency: str) -> Path:
     return data_dir / f"dte_boundaries_{currency}_USDC.csv"
+
+
+def kline_csv_path(data_dir: Path, currency: str) -> Path:
+    return data_dir / f"klines_{currency}_USDC.csv"
+
+
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
+    try:
+        with path.open(newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
+
+
+def write_csv_rows(path: Path, header: list[str], rows: list[dict[str, Any]]) -> None:
+    temp_path = path.with_suffix(f"{path.suffix}.tmp")
+    with temp_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=header)
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(temp_path, path)
+
+
+def fetch_klines(currency: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+    result = get("public/get_tradingview_chart_data", {
+        "instrument_name": f"{currency}_USDC-PERPETUAL",
+        "resolution": "3",
+        "start_timestamp": str(start_ms),
+        "end_timestamp": str(end_ms),
+    })
+    ticks = result.get("ticks", [])
+    opens = result.get("open", [])
+    highs = result.get("high", [])
+    lows = result.get("low", [])
+    closes = result.get("close", [])
+    volumes = result.get("volume", [])
+    rows: list[dict[str, Any]] = []
+    for index, tick in enumerate(ticks):
+        if any(values[index] is None for values in (opens, highs, lows, closes)):
+            continue
+        rows.append({
+            "time": int(tick) // 1000,
+            "open": float(opens[index]),
+            "high": float(highs[index]),
+            "low": float(lows[index]),
+            "close": float(closes[index]),
+            "volume": float(volumes[index]) if index < len(volumes) and volumes[index] else 0.0,
+        })
+    return rows
+
+
+def update_klines(data_dir: Path, currency: str) -> int:
+    """首次补足 400 根；后续仅拉取并合并最新 bar，最多保留 20000 根。"""
+    path = kline_csv_path(data_dir, currency)
+    existing = read_csv_rows(path)
+    now_ms = int(time.time() * 1000)
+    needs_backfill = len(existing) < KLINE_BACKFILL_ROWS
+    if needs_backfill:
+        start_ms = now_ms - KLINE_BACKFILL_ROWS * 180 * 1000
+    else:
+        latest_time = int(existing[-1]["time"])
+        start_ms = (latest_time - 180) * 1000
+
+    fetched = fetch_klines(currency, start_ms, now_ms)
+    merged = {int(row["time"]): row for row in existing}
+    merged.update({int(row["time"]): row for row in fetched})
+    rows = [merged[key] for key in sorted(merged)]
+    if needs_backfill:
+        rows = rows[-KLINE_BACKFILL_ROWS:]
+    else:
+        rows = rows[-KLINE_MAX_ROWS:]
+    write_csv_rows(path, KLINE_HEADER, rows)
+    return len(rows)
 
 
 def sample_currency(
@@ -130,22 +206,11 @@ def sample_currency(
 
 def append_rows(rows: list[dict[str, Any]], path: Path, max_rows: int) -> None:
     """原子写入最新记录，避免 HTTP 服务读到截断的 CSV。"""
-    existing: list[dict[str, str]] = []
-    try:
-        with path.open(newline="", encoding="utf-8") as f:
-            existing = list(csv.DictReader(f))
-    except FileNotFoundError:
-        pass
-
+    existing = read_csv_rows(path)
     merged: list[dict[str, Any]] = [*existing, *rows]
     if max_rows:
         merged = merged[-max_rows:]
-    temp_path = path.with_suffix(f"{path.suffix}.tmp")
-    with temp_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=HEADER)
-        writer.writeheader()
-        writer.writerows(merged)
-    os.replace(temp_path, path)
+    write_csv_rows(path, HEADER, merged)
 
 
 def next_boundary(now: float, interval: int) -> float:
@@ -192,7 +257,8 @@ def main() -> None:
     data_dir.mkdir(parents=True, exist_ok=True)
     print(
         f"采集器启动 | 标的: {', '.join(args.currencies)} | 目录: {data_dir} | "
-        f"间隔: {args.interval}s | 每文件最多: {args.max_rows or '不限'} 行",
+        f"间隔: {args.interval}s | BEP 每文件最多: {args.max_rows or '不限'} 行 | "
+        f"K线最多: {KLINE_MAX_ROWS} 根",
         flush=True,
     )
 
@@ -203,17 +269,22 @@ def main() -> None:
                 {"currency": "USDC", "kind": "option", "expired": "false"},
             )
             for currency in args.currencies:
-                rows = sample_currency(currency, instruments)
-                if not rows:
-                    print(f"{currency}: 没有可用的 USDC linear 期权", flush=True)
-                    continue
-                append_rows(rows, csv_path(data_dir, currency), args.max_rows)
-                expiries = ", ".join(sorted({str(row["expiry"]) for row in rows}))
-                print(
-                    f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%SZ}] {currency} "
-                    f"采样 {len(rows)} 行 | 现货 {float(rows[0]['spot']):,.4f} | 到期 {expiries}",
-                    flush=True,
-                )
+                try:
+                    rows = sample_currency(currency, instruments)
+                    if not rows:
+                        print(f"{currency}: 没有可用的 USDC linear 期权", flush=True)
+                        continue
+                    append_rows(rows, csv_path(data_dir, currency), args.max_rows)
+                    kline_count = update_klines(data_dir, currency)
+                    expiries = ", ".join(sorted({str(row["expiry"]) for row in rows}))
+                    print(
+                        f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%SZ}] {currency} "
+                        f"采样 {len(rows)} 行 | K线 {kline_count} 根 | "
+                        f"现货 {float(rows[0]['spot']):,.4f} | 到期 {expiries}",
+                        flush=True,
+                    )
+                except Exception as e:
+                    print(f"[{datetime.now(timezone.utc):%H:%M:%SZ}] {currency} 采样失败: {e}", flush=True)
         except Exception as e:
             print(f"[{datetime.now(timezone.utc):%H:%M:%SZ}] 采样失败: {e}", flush=True)
 

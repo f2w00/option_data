@@ -1,4 +1,4 @@
-"""HTTP 服务器：静态页面 + BEP 边界 JSON + Deribit 3m K 线。
+"""HTTP 服务器：静态页面 + 本地 BEP 边界与 3m K 线 JSON。
 
 配合 collect_dte_boundaries.py（后台 3m 采样）与 dte_tv.html（前端 TradingView
 Lightweight Charts 图表）使用。
@@ -7,12 +7,11 @@ Lightweight Charts 图表）使用。
     /                  → dte_tv.html
     /currencies        → 可选 USDC linear 标的
     /bep?currency=BTC  → BEP 边界时序 JSON（读分标的 CSV）
-    /klines?currency=BTC&limit=5000 → Deribit USDC linear 3m K 线
+    /klines?currency=BTC&limit=400 → 本地 USDC linear 3m K 线
     /spot?currency=BTC → 最新现货价
 用法: uv run python serve_bep.py [--data-dir PATH]
 
-注: K 线用 Deribit 而非 Binance —— Binance fapi 在本机网络不可达，且 Deribit
-    与 BEP/现货同源，价格口径一致。服务器用多线程，单个慢请求不阻塞整体。
+注: 采集器从 Deribit 写入 K 线；服务器仅读本地 CSV，单个慢请求不阻塞整体。
 """
 
 from __future__ import annotations
@@ -22,17 +21,13 @@ import csv
 import json
 import mimetypes
 import sys
-import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import TextIOWrapper
 from pathlib import Path
-from threading import Lock
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
-
-import requests
 
 if hasattr(sys.stdout, "reconfigure"):
     stdout = cast(TextIOWrapper, sys.stdout)
@@ -41,19 +36,13 @@ if hasattr(sys.stdout, "reconfigure"):
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = ROOT
 data_dir = DEFAULT_DATA_DIR
-DERIBIT_TV = "https://www.deribit.com/api/v2/public/get_tradingview_chart_data"
 PORT = 8766
 HOST = "0.0.0.0"
 DEFAULT_CURRENCY = "BTC"
 SUPPORTED_CURRENCIES = ("BTC", "ETH", "SOL", "XRP", "AVAX")
-DEFAULT_KLINES_LIMIT = 5_000
-MAX_KLINES_LIMIT = 20_000
+DEFAULT_KLINES_LIMIT = 400
+MAX_KLINES_LIMIT = 5_000
 STATIC_SUFFIXES = {".css", ".html", ".js"}
-
-# K 线缓存（Deribit 可达，缓存减少请求；TTL 15s 兼顾实时性）
-_KLINES_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
-_KLINES_LOCK = Lock()
-_KLINES_TTL = 15.0
 
 
 def _floor180(ts: str) -> int:
@@ -64,6 +53,10 @@ def _floor180(ts: str) -> int:
 
 def currency_csv_path(currency: str) -> Path:
     return data_dir / f"dte_boundaries_{currency}_USDC.csv"
+
+
+def kline_csv_path(currency: str) -> Path:
+    return data_dir / f"klines_{currency}_USDC.csv"
 
 
 def validate_currency(value: str) -> str:
@@ -127,44 +120,26 @@ def bep_payload(currency: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def klines_payload(currency: str, limit: int) -> list[dict[str, Any]]:
-    """Deribit USDC linear perpetual 3m K 线（标准 OHLCV）。"""
-    now = time.time()
-    cache_key = (currency, limit)
-    with _KLINES_LOCK:
-        cached = _KLINES_CACHE.get(cache_key)
-        if cached and now - cached["ts"] < _KLINES_TTL:
-            return cached["data"]
+    """从本地 CSV 返回最新的 USDC linear perpetual 3m K 线。"""
+    try:
+        with kline_csv_path(currency).open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
 
-    now_ms = int(now * 1000)
-    start_ms = now_ms - limit * 180 * 1000  # limit 根 3m 往前推
-    r = requests.get(DERIBIT_TV, params={
-        "instrument_name": f"{currency}_USDC-PERPETUAL",
-        "resolution": "3",
-        "start_timestamp": start_ms,
-        "end_timestamp": now_ms,
-    }, timeout=15)
-    r.raise_for_status()
-    res = r.json().get("result", {})
-
-    ticks = res.get("ticks", [])
-    o = res.get("open", [])
-    h = res.get("high", [])
-    l = res.get("low", [])
-    c = res.get("close", [])
-    v = res.get("volume", [])
-    out = []
-    for i, t in enumerate(ticks):
-        # Deribit 无成交的 bar 会返回 null，跳过。
-        if o[i] is None or h[i] is None or l[i] is None or c[i] is None:
+    out: list[dict[str, Any]] = []
+    for row in rows[-limit:]:
+        try:
+            out.append({
+                "time": int(row["time"]),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]),
+            })
+        except (KeyError, TypeError, ValueError):
             continue
-        out.append({
-            "time": int(t) // 1000,
-            "open": float(o[i]), "high": float(h[i]),
-            "low": float(l[i]), "close": float(c[i]),
-            "volume": float(v[i]) if i < len(v) and v[i] else 0.0,
-        })
-    with _KLINES_LOCK:
-        _KLINES_CACHE[cache_key] = {"data": out, "ts": now}
     return out
 
 
@@ -248,8 +223,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._static(u.path)
         except ValueError as e:
             self._json({"error": str(e)}, status=400)
-        except requests.RequestException:
-            self._json({"error": "Deribit K 线服务暂不可用"}, status=502)
         except Exception:
             self._json({"error": "服务器内部错误"}, status=500)
 
